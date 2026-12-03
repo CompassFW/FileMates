@@ -213,3 +213,23 @@ def test_sec2_multiple_records_still_split_on_record_separator():
     assert len(rems) == 2
     assert (rems[0].name, rems[0].completed, rems[0].body) == ("T1", True, f"body1{US}x")
     assert (rems[1].name, rems[1].completed, rems[1].body) == ("T2", False, "body2")
+
+
+# =========================================================================== #
+# ROBUST-1 — a reminder WITHOUT notes (body = missing value) must not crash the
+# listing. Real incident 2026-12-03: `body of theItem as string` raised -1700 on a
+# manual reminder without notes, which blocked every scheduled run (react/create).
+# =========================================================================== #
+def test_robust1_list_script_guards_missing_body():
+    runner = _CapturingRunner(raw="")
+    runner.list_reminders(LIST)
+    script = runner.scripts[0]
+    assert "(body of theItem as string)" not in script     # the crashing coercion is gone
+    assert "missing value" in script                         # body is checked before coercion
+
+
+def test_robust1_reminder_with_empty_body_still_parses():
+    raw = "Manual" + US + "false" + US + "" + RS
+    rems = _CapturingRunner(raw=raw).list_reminders(LIST)
+    assert len(rems) == 1
+    assert (rems[0].name, rems[0].completed, rems[0].body) == ("Manual", False, "")
