@@ -537,7 +537,14 @@ class OsascriptRunner:
             "        repeat with theItem in theItems",
             '            set theName to (name of theItem as string)',
             '            set theDone to (completed of theItem as string)',
-            '            set theBody to (body of theItem as string)',
+            # A reminder without notes has body = missing value; coercing that to string
+            # raises -1700 and kills the whole listing (incident 2026-12-03).
+            '            set rawBody to body of theItem',
+            '            if rawBody is missing value then',
+            '                set theBody to ""',
+            '            else',
+            '                set theBody to (rawBody as string)',
+            '            end if',
             "            set theOut to theOut & theName & theUnit & theDone"
             " & theUnit & theBody & theRec",
             "        end repeat",
