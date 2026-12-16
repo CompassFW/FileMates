@@ -33,7 +33,7 @@ import shutil
 import sys
 from pathlib import Path
 
-__version__ = "0.7.0"  # x-release-please-version
+__version__ = "0.8.0"  # x-release-please-version
 
 DEFAULT_ROOT = Path.home() / "Downloads"
 DEFAULT_TRASH = Path.home() / ".Trash"
