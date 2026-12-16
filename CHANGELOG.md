@@ -5,6 +5,14 @@ All notable changes to FileMates are documented here. The format follows
 [SemVer](https://semver.org/) (0.x = early project, interfaces may still change).
 Maintained automatically by release-please from Conventional Commits.
 
+## [0.6.2](https://github.com/CompassFW/FileMates/compare/v0.6.1...v0.6.2) (2026-12-16)
+
+
+### Bug Fixes
+
+* **reminders:** read the list in bulk and never re-create a checked-off to-do ([4789851](https://github.com/CompassFW/FileMates/commit/4789851b047519444b92aa432dc4a667356d7289))
+* **reminders:** tolerate reminders without notes when listing ([9487afc](https://github.com/CompassFW/FileMates/commit/9487afc12097cd8da3c32c8763de8f6c42cc3fb7))
+
 ## [0.6.1](https://github.com/CompassFW/FileMates/compare/v0.6.0...v0.6.1) (2026-08-31)
 
 
