@@ -5,6 +5,13 @@ All notable changes to FileMates are documented here. The format follows
 [SemVer](https://semver.org/) (0.x = early project, interfaces may still change).
 Maintained automatically by release-please from Conventional Commits.
 
+## [0.7.0](https://github.com/CompassFW/FileMates/compare/v0.6.2...v0.7.0) (2026-12-16)
+
+
+### Features
+
+* **fetch:** remember filed mails and survive dropped mail connections ([148bf4b](https://github.com/CompassFW/FileMates/commit/148bf4bb475c2ca4532e0f1f6c4e8257dcef8735))
+
 ## [0.6.2](https://github.com/CompassFW/FileMates/compare/v0.6.1...v0.6.2) (2026-12-16)
 
 
