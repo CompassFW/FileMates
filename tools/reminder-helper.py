@@ -48,6 +48,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -465,6 +466,14 @@ def _parse_iso_due(iso_due: Optional[str]) -> Optional[datetime]:
         return None                                  # never emit a phantom/garbled date
 
 
+# Reading the list is safe to repeat, so transient failures are retried: the list changed
+# between two bulk reads (our own marker), or Reminders dropped the connection (-609, seen in
+# scheduled runs). Writes are NEVER retried — that could create a reminder twice.
+LIST_CHANGED_ERROR = 9001
+LIST_READ_ATTEMPTS = 3
+_TRANSIENT_READ_CODES = (f"({LIST_CHANGED_ERROR})", "(-609)")
+
+
 class OsascriptRunner:
     """Real boundary to Apple Reminders. Owns ALL AppleScript generation (the only place
     reserved-word/inline-if landmines can occur). `integration-fake` until the human smoke."""
@@ -482,6 +491,19 @@ class OsascriptRunner:
         if proc.returncode != 0:
             raise RuntimeError(f"osascript failed (rc={proc.returncode}): {proc.stderr.strip()}")
         return proc.stdout.strip()
+
+    def _run_read(self, script: str) -> str:
+        """_run for READ-ONLY scripts: retry transient failures, then raise. Never returns an
+        empty result for a failed read — that would look like "no reminders" and re-create all."""
+        for attempt in range(1, LIST_READ_ATTEMPTS + 1):
+            try:
+                return self._run(script)
+            except RuntimeError as e:
+                transient = any(code in str(e) for code in _TRANSIENT_READ_CODES)
+                if not transient or attempt == LIST_READ_ATTEMPTS:
+                    raise
+                time.sleep(2)
+        raise AssertionError("unreachable")
 
     def _due_block(self, iso_due: Optional[str]):
         """AppleScript lines that bind `theDue` to the ISO due date (or None if no due date).
@@ -533,26 +555,37 @@ class OsascriptRunner:
             # A not-yet-created list must degrade to "no reminders", never a -1728 crash
             # (S-3 robustness: dry-run / first run before the list exists).
             f"    if exists list {quoted} then",
-            f"        set theItems to every reminder in list {quoted}",
-            "        repeat with theItem in theItems",
-            '            set theName to (name of theItem as string)',
-            '            set theDone to (completed of theItem as string)',
-            # A reminder without notes has body = missing value; coercing that to string
-            # raises -1700 and kills the whole listing (incident 2026-12-03).
-            '            set rawBody to body of theItem',
-            '            if rawBody is missing value then',
-            '                set theBody to ""',
-            '            else',
-            '                set theBody to (rawBody as string)',
-            '            end if',
-            "            set theOut to theOut & theName & theUnit & theDone"
-            " & theUnit & theBody & theRec",
-            "        end repeat",
+            # BULK reads: one request per property for the whole list. Asking each reminder
+            # for name/completed/body separately took 72-254 s for 33 reminders, bulk 3-7 s
+            # (measured 2026-12-16). The ids are read before and after, so a list that changes
+            # in between is detected instead of pairing one reminder's body with another's name.
+            f"        set idsBefore to id of every reminder in list {quoted}",
+            f"        set theNames to name of every reminder in list {quoted}",
+            f"        set theFlags to completed of every reminder in list {quoted}",
+            f"        set theBodies to body of every reminder in list {quoted}",
+            f"        set idsAfter to id of every reminder in list {quoted}",
+            "    else",
+            '        return ""',
             "    end if",
             "end tell",
+            "if idsBefore is not idsAfter or (count of theBodies) is not (count of idsBefore) then",
+            f'    error "reminder list changed while reading" number {LIST_CHANGED_ERROR}',
+            "end if",
+            "repeat with theIndex from 1 to (count of theNames)",
+            # A reminder without notes has body = missing value; coercing that to string
+            # raises -1700 and kills the whole listing (incident 2026-12-03).
+            "    set rawBody to item theIndex of theBodies",
+            "    if rawBody is missing value then",
+            '        set theBody to ""',
+            "    else",
+            "        set theBody to (rawBody as string)",
+            "    end if",
+            "    set theOut to theOut & (item theIndex of theNames as string) & theUnit"
+            " & (item theIndex of theFlags as string) & theUnit & theBody & theRec",
+            "end repeat",
             "return theOut",
         ])
-        raw = self._run(script)
+        raw = self._run_read(script)
         reminders: list = []
         for record in raw.split(rec):
             if not record:
@@ -667,15 +700,26 @@ def open_gmail_ids_from_reminders(reminders: list) -> set:
     is deterministic, so it catches a re-processed same-mail task whose topic was reworded.
     Only OPEN reminders count — a fully-completed prior mail must not silently swallow a new task
     (that stays governed by the task-key + repeat-of-done rule)."""
+    return _gmail_ids(reminders, completed=False)
+
+
+def done_gmail_ids_from_reminders(reminders: list) -> set:
+    """The gmail ids of reminders the user already CHECKED OFF. Third dedup axis: a mail that
+    stays in the inbox after its to-do is done gets re-read by the next run, usually with a
+    reworded topic, so the task-key axis alone would re-create a finished to-do."""
+    return _gmail_ids(reminders, completed=True)
+
+
+def _gmail_ids(reminders: list, completed: bool) -> set:
     ids = set()
     for rem in reminders:
-        if rem.completed:
+        if bool(rem.completed) is not completed:
             continue
         # parse_token returns None for a degenerate body with 0 OR ≥2 well-formed [gmail:]
         # tokens. Such a reminder (the tool never writes one — the id is the single mandatory
         # last line) is also not is_filemates_reminder and contributes no open_key, so the
         # whole tool treats it consistently as "no single identity". We deliberately do NOT
-        # count it as an open id (favouring no-false-skip over catching a degenerate body).
+        # count it (favouring no-false-skip over catching a degenerate body).
         gid = parse_token(rem.body)                 # exactly-one well-formed [gmail:<id>] or None
         if gid:
             ids.add(gid)
@@ -683,7 +727,8 @@ def open_gmail_ids_from_reminders(reminders: list) -> set:
 
 
 def plan_creations(candidates: list, open_keys: set, completed_keys: set,
-                   open_gmail_ids: set = frozenset()) -> dict:
+                   open_gmail_ids: set = frozenset(),
+                   done_gmail_ids: set = frozenset()) -> dict:
     """AC-R2..R5, R7. Pure: for each TaskCandidate (one per task), task_key → decide_create:
       'create' → build ReminderSpec(title=build_title, notes=build_notes, due=decide_due_date)
       'ask-*'  → recorded as an ask (never silently create).
@@ -694,6 +739,10 @@ def plan_creations(candidates: list, open_keys: set, completed_keys: set,
     a genuine new task worth a duplicate. open_gmail_ids is the live list only and is NEVER
     extended within the loop, so AC-R7 (several tasks for one mail in ONE run) is preserved: those
     candidates share a gmail id that is NOT in the pre-run snapshot, so they all create.
+
+    THIRD DEDUP AXIS (done_gmail_ids): the mail's reminder was already checked off and only the
+    topic wording drifted (2026-12-16). Surfaced as 'ask-mail-already-done' rather than skipped,
+    so a genuinely new task in an already handled mail is never lost silently.
     Returns {'create': [ReminderSpec, …], 'asks': [...]}.  No I/O."""
     plan: dict = {"create": [], "asks": []}
     open_set = set(open_keys)                       # local copy so newly-planned keys dedup too
@@ -709,6 +758,9 @@ def plan_creations(candidates: list, open_keys: set, completed_keys: set,
         if decision == "create":
             if cand.gmail_id in open_gmail_ids:     # same mail already open under another topic
                 continue                            # → silent skip (no duplicate); NOT an ask
+            if cand.gmail_id in done_gmail_ids:     # user already checked this mail off
+                plan["asks"].append({"topic": cand.topic, "reason": "ask-mail-already-done"})
+                continue
             spec = ReminderSpec(
                 title=build_title(cand.who, cand.what, cand.why, cand.grey_area),
                 notes=build_notes(cand.recap, cand.mail_date, cand.gmail_id,
@@ -895,7 +947,8 @@ def cmd_create(args, runner: OsascriptRunner) -> int:
     live = runner.list_reminders(args.list)
     open_keys, completed_keys = _keys_from_reminders(live)
     open_gmail_ids = open_gmail_ids_from_reminders(live)
-    plan = plan_creations(candidates, open_keys, completed_keys, open_gmail_ids)
+    plan = plan_creations(candidates, open_keys, completed_keys, open_gmail_ids,
+                          done_gmail_ids_from_reminders(live))
     if not args.dry_run:
         apply_creations(runner, args.list, plan["create"])
     print(f"create: {len(plan['create'])}  ask: {len(plan['asks'])}"

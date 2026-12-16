@@ -13,6 +13,7 @@
 # intact: several tasks for one mail passed in ONE run all create, because the
 # guard checks only the frozen pre-run snapshot, never within-run siblings.
 # --------------------------------------------------------------------------- #
+import json
 from datetime import date
 
 import reminder_helper as rh
@@ -128,7 +129,6 @@ def test_cmd_create_wiring_skips_same_mail_across_runs(monkeypatch):
     live = [_open_rem("vendor invoice overdue 06-2026", "aaaa1111bbbb2222")]
     runner = _Runner(live)
     monkeypatch.setattr(rh, "OsascriptRunner", lambda: runner)
-    import json
     payload = json.dumps([{
         "who": "Vendor", "what": "pay", "topic": "vendor invoice overdue",
         "recap": "r", "mail_date": "2026-06-11", "gmail_id": "aaaa1111bbbb2222",
@@ -136,3 +136,39 @@ def test_cmd_create_wiring_skips_same_mail_across_runs(monkeypatch):
     rc = rh.main(["--list", "Email-Tasks", "create", "--json", payload])
     assert rc == 0
     assert all(c[0] != "create_reminder" for c in runner.calls)
+
+
+# --- third axis: the mail was already reminded AND checked off ------------- #
+# Real case 2026-12-16: the owner checked off reminders while their mails were still in the
+# inbox; the next run reworded the topics, so the task-key axis saw "new" tasks and would
+# have re-created six finished to-dos.
+def test_checked_off_mail_with_drifted_topic_asks_instead_of_recreating():
+    plan = rh.plan_creations([_cand("reworded topic", "mailDone")], set(),
+                             {rh.task_key("original topic")}, done_gmail_ids={"mailDone"})
+    assert plan["create"] == []
+    assert plan["asks"] == [{"topic": "reworded topic", "reason": "ask-mail-already-done"}]
+
+
+def test_open_reminder_wins_over_done_for_the_same_mail():
+    plan = rh.plan_creations([_cand("reworded", "mailX")], set(), set(),
+                             open_gmail_ids={"mailX"}, done_gmail_ids={"mailX"})
+    assert plan == {"create": [], "asks": []}            # still open → silent skip, no noise
+
+
+def test_done_gmail_ids_from_reminders_counts_only_completed_filemates():
+    rems = [
+        _open_rem("a", "open1", completed=False),
+        _open_rem("b", "done1", completed=True),
+        rh.Reminder(name="manual", body="no anchors here", completed=True),
+    ]
+    assert rh.done_gmail_ids_from_reminders(rems) == {"done1"}
+
+
+def test_cmd_create_wiring_asks_for_checked_off_mail(monkeypatch, capsys):
+    runner = _Runner([_open_rem("original topic", "aaaa1111bbbb2222", completed=True)])
+    monkeypatch.setattr(rh, "OsascriptRunner", lambda: runner)
+    payload = json.dumps([{"who": "V", "what": "W", "topic": "reworded topic", "recap": "r",
+                           "mail_date": "2026-12-15", "gmail_id": "aaaa1111bbbb2222"}])
+    assert rh.main(["--list", "L", "create", "--json", payload]) == 0
+    assert not [c for c in runner.calls if c[0] == "create_reminder"]
+    assert "ask-mail-already-done" in capsys.readouterr().out

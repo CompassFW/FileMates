@@ -349,7 +349,9 @@ Add a deadline **only if the mail explicitly names one** — **never invent one*
 a mail with several actions → several objects, never one bundled mega-task). The helper dedups
 against the live list, builds the title/notes/anchors, sets a due date only if you pass an explicit
 one, and creates the survivors; repeat-of-done and identity-less tasks come back as **asks** for you
-to raise with the user:
+to raise with the user. `ask-mail-already-done` means: this very mail already had a reminder and the
+user checked it off — never re-create it, just report it. Pass **all candidates in one call**; each
+call re-reads the whole reminder list:
 
 ```bash
 echo '[{"who":"Alex Beispiel","what":"Büroumzug","why":"Wegen Rückerstattung Umzugskosten",

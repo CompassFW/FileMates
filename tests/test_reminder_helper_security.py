@@ -27,6 +27,7 @@ These tests FAIL against the current code for the right reason:
 """
 import re as _re
 
+import pytest
 import reminder_helper as rh
 
 LIST = "Email-Tasks"
@@ -226,6 +227,66 @@ def test_robust1_list_script_guards_missing_body():
     script = runner.scripts[0]
     assert "(body of theItem as string)" not in script     # the crashing coercion is gone
     assert "missing value" in script                         # body is checked before coercion
+
+
+# --------------------------------------------------------------------------- #
+# PERF-1 — the list is read in BULK (one request per property, not three per
+# reminder). Measured 2026-12-16 on 33 reminders: 72-254 s per item, 3-7 s bulk.
+# --------------------------------------------------------------------------- #
+def test_perf1_list_script_reads_properties_in_bulk():
+    runner = _CapturingRunner(raw="")
+    runner.list_reminders(LIST)
+    script = runner.scripts[0]
+    tell_block = script[script.index("tell application"):script.index("end tell")]
+    for prop in ("name", "completed", "body"):
+        assert f"{prop} of every reminder" in tell_block
+    assert "repeat" not in tell_block                        # no per-item Apple Events
+
+
+def test_perf1_list_script_detects_a_list_that_changed_while_reading():
+    # Three separate bulk reads are only safe to zip together if the list did not change in
+    # between; the script compares the ids before and after and raises instead of mispairing.
+    runner = _CapturingRunner(raw="")
+    runner.list_reminders(LIST)
+    script = runner.scripts[0]
+    assert script.count("id of every reminder") == 2
+    assert f"number {rh.LIST_CHANGED_ERROR}" in script
+    assert "if idsBefore is not idsAfter" in script
+
+
+class _FlakyRunner(rh.OsascriptRunner):
+    """Fails the first `failures` reads with `message`, then returns one reminder."""
+
+    def __init__(self, failures, message):
+        self.calls, self._failures, self._message = 0, failures, message
+
+    def _run(self, script):
+        self.calls += 1
+        if self.calls <= self._failures:
+            raise RuntimeError(self._message)
+        return "A" + US + "true" + US + "b" + RS
+
+
+def test_perf1_transient_read_errors_are_retried(monkeypatch):
+    monkeypatch.setattr(rh.time, "sleep", lambda s: None)
+    for code in (rh.LIST_CHANGED_ERROR, -609):
+        runner = _FlakyRunner(2, f"osascript failed (rc=1): execution error: x ({code})")
+        assert [r.name for r in runner.list_reminders(LIST)] == ["A"]
+        assert runner.calls == 3
+
+
+def test_perf1_persistent_or_unknown_read_error_still_raises(monkeypatch):
+    # Fail closed: an unreadable list must never look like an empty one (that would
+    # re-create every reminder).
+    monkeypatch.setattr(rh.time, "sleep", lambda s: None)
+    persistent = _FlakyRunner(99, "osascript failed (rc=1): execution error: x (-609)")
+    with pytest.raises(RuntimeError):
+        persistent.list_reminders(LIST)
+    assert persistent.calls == rh.LIST_READ_ATTEMPTS
+    unknown = _FlakyRunner(1, "osascript failed (rc=1): execution error: x (-1743)")
+    with pytest.raises(RuntimeError):
+        unknown.list_reminders(LIST)
+    assert unknown.calls == 1
 
 
 def test_robust1_reminder_with_empty_body_still_parses():
