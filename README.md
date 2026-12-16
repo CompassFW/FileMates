@@ -232,6 +232,9 @@ files them into the folder, and **verifies** them on disk.
   its original name, and its mail is **kept** (not trashed — you may still need the password).
   Override the folder name with `--protected-folder`. Treat that folder as ignored: don't
   re-process or open its files.
+- **Filed mails are not downloaded twice** (Gmail ids). The tool remembers which documents it
+  filed in `.filemates-filed.local.json` (local, git-ignored) and re-checks them on disk each
+  time. `--known <id>,<id>` lists what is done without connecting to the mail server.
 - **Always `--dry-run` first** for batch runs: it shows the resolved folder, the matched
   count, and what would be filed/trashed — verify before the real run.
 

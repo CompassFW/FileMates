@@ -391,6 +391,11 @@ For keep-worthy attachments (PDF/DOCX/XLSX — not signatures/logos/ICS).
 **Preferred: the IMAP downloader `tools/fetch-attachments.py`** (provider-agnostic, no
 browser, deterministic). It downloads, renames, files into the folder map, and verifies.
 Example: `MAIL_APP_PASSWORD=… python3 tools/fetch-attachments.py --from <sender> --since <date> --type invoices`.
+
+**Skip mails that are already done.** Before touching attachments, pass all candidate Gmail ids once:
+`python3 tools/fetch-attachments.py --known <id>,<id>,…`. It works offline and verifies on disk.
+`FILED` = every document is filed, do not fetch or dry-run it again. `FETCH` = look at it as usual.
+This is about attachments only: a `FILED` mail can still need a reminder or sorting.
 It deletes **only** senders on the user's `delete-after-filing` list, **only** after the
 attachment is verified on disk, and **only reversibly** (it probes the server and moves the
 mail to its recoverable Trash — permanent `EXPUNGE` is refused without `--force-expunge`).

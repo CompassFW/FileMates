@@ -49,6 +49,7 @@ import signal
 import ssl
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -95,6 +96,14 @@ DOWNLOAD_FALLBACK = TOOLS_DIR.parent / "downloads"
 # A Google Cloud "project" is just a free registration that yields a client id/secret;
 # it stores none of your mail. Auth runs locally; tokens are saved git-ignored on disk.
 OAUTH_TOKEN_FILE = TOOLS_DIR / "oauth-token.local.json"
+# Local memory of which mails are already filed (gitignored, see "ledger" section below).
+FILED_LEDGER = TOOLS_DIR.parent / ".filemates-filed.local.json"
+# Without a timeout a stalled socket hangs the whole run; every mail-server step gets one.
+IMAP_TIMEOUT = 30
+IMAP_ATTEMPTS = 3
+# What a dropped/stalled connection looks like. NOT imaplib.IMAP4.error in general: that is the
+# server's considered "no" (wrong credentials, bad command) and must never be retried.
+TRANSIENT_NET_ERRORS = (OSError, imaplib.IMAP4.abort)
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GOOGLE_MAIL_SCOPE = "https://mail.google.com/"
@@ -418,6 +427,84 @@ def find_filed_by_payload(folder: Path, payload_md5: str) -> Path | None:
         if filed.exists():
             return filed
     return None
+
+
+# --------------------------------------------------------------------------- #
+# Ledger of filed mails. A mail never changes, so once all its documents are filed there is
+# no reason to download it again — but mails stay in the inbox for weeks, and scheduled runs
+# used to fetch the same one dozens of times. The ledger is a SHORTCUT, never evidence: each
+# use re-verifies the document on disk (payload sidecar), and anything missing, ambiguous or
+# unreadable falls back to the normal download.
+# --------------------------------------------------------------------------- #
+def load_ledger() -> dict:
+    """{gmail_id: entry}; {} for a missing or malformed file."""
+    try:
+        mails = json.loads(FILED_LEDGER.read_text(encoding="utf-8"))["mails"]
+        return mails if isinstance(mails, dict) else {}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
+
+def ledger_entry(gmail_id: str, mails: dict | None = None) -> dict | None:
+    """A structurally valid entry, or None."""
+    e = (load_ledger() if mails is None else mails).get(gmail_id)
+    if not isinstance(e, dict) or not isinstance(e.get("names"), list) \
+            or not isinstance(e.get("docs"), dict) or not isinstance(e.get("complete"), bool):
+        return None
+    keys = ("md5", "folder", "target")
+    if not all(isinstance(d, dict) and all(isinstance(d.get(k), str) for k in keys)
+               for d in e["docs"].values()):
+        return None
+    return e
+
+
+def filed_on_disk(entry: dict, name: str) -> Path | None:
+    """The verified file for attachment `name`, or None if it is not (or no longer) there."""
+    d = entry["docs"].get(name)
+    return find_filed_by_payload(Path(d["folder"]), d["md5"]) if d else None
+
+
+def remember_mail(gmail_id: str, names: list, docs: dict, has_unfileable: bool) -> None:
+    """Merge what this run learned about one mail (best-effort, atomic). Two attachments with
+    the same name cannot be told apart later, so such a mail is never remembered."""
+    if len(set(names)) != len(names):
+        return
+    mails = load_ledger()
+    old = ledger_entry(gmail_id, mails) or {"docs": {}}
+    mails[gmail_id] = {"names": names, "complete": not has_unfileable,
+                       "docs": {**old["docs"], **docs}}
+    tmp = FILED_LEDGER.with_name(FILED_LEDGER.name + ".tmp")
+    try:
+        tmp.write_text(json.dumps({"mails": mails}, ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(tmp, FILED_LEDGER)
+    except OSError:
+        pass            # only an optimisation; never block filing on it
+
+
+def known_request(gmail_id: str, target: str, selector: str | None) -> list | None:
+    """[(attachment name, filed path)] if EVERY document this request would file is already
+    filed for the same target and still on disk; None means: ask the mail server."""
+    entry = ledger_entry(gmail_id)
+    if entry is None or not entry["complete"]:
+        return None
+    wanted = [n for n in entry["names"] if not selector or selector.lower() in n.lower()]
+    found = [(n, filed_on_disk(entry, n)) for n in wanted]
+    if not found or any(p is None or entry["docs"][n]["target"] != target for n, p in found):
+        return None
+    return found
+
+
+def report_known(gmail_ids: list) -> int:
+    """--known: split ids into FILED (nothing left to file) and FETCH (look at it). Offline."""
+    mails = load_ledger()
+    filed, fetch = [], []
+    for gid in gmail_ids:
+        e = ledger_entry(gid, mails)
+        done = e is not None and e["complete"] and all(filed_on_disk(e, n) for n in e["names"])
+        (filed if done else fetch).append(gid)
+    print(f"FILED: {len(filed)} Mail(s): {', '.join(filed)}")
+    print(f"FETCH: {len(fetch)} Mail(s): {', '.join(fetch)}")
+    return 0
 
 
 # --------------------------------------------------------------------------- #
@@ -801,10 +888,14 @@ def _post_token(params: dict) -> dict:
         with urllib.request.urlopen(req, timeout=30) as resp:
             return json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:               # Google returns a JSON error body
+        if e.code >= 500:
+            return {"error": f"HTTP {e.code}", "transient": True}
         try:
             return json.loads(e.read().decode())
         except Exception:
             return {"error": f"HTTP {e.code}"}
+    except OSError as e:                              # URLError, timeout, dropped connection
+        return {"error": str(e), "transient": True}
     except Exception as e:
         return {"error": str(e)}
 
@@ -886,6 +977,8 @@ def oauth_access_token(cfg: dict) -> str:
         "client_secret": cfg.get("oauth_client_secret"),
         "refresh_token": refresh, "grant_type": "refresh_token",
     })
+    if tok.get("transient"):                          # network trouble, NOT a revoked token
+        raise ConnectionError(f"token refresh: {tok['error']}")
     if "access_token" not in tok:
         raise RuntimeError(f"token refresh failed ({tok.get('error', tok)}); "
                            "the refresh token may be revoked — rerun --auth-setup.")
@@ -934,6 +1027,23 @@ def select_mailbox(imap: imaplib.IMAP4_SSL, mailbox: str, host: str, readonly: b
             if typ == "OK":
                 return allm
     raise RuntimeError(f"could not select mailbox {mailbox!r} (server said {typ}).")
+
+
+def open_mailbox(host: str, port: int, cfg: dict, user: str, mailbox: str, readonly: bool):
+    """Connect, log in and select, retrying only network trouble. Returns (imap, method, mailbox).
+    Raises imaplib.IMAP4.error / RuntimeError for a real refusal, ConnectionError when the
+    server stays unreachable."""
+    for attempt in range(1, IMAP_ATTEMPTS + 1):
+        try:
+            imap = imaplib.IMAP4_SSL(host, port, ssl_context=ssl.create_default_context(),
+                                     timeout=IMAP_TIMEOUT)
+            method = imap_login(imap, cfg, user)
+            return imap, method, select_mailbox(imap, mailbox, host, readonly=readonly)
+        except TRANSIENT_NET_ERRORS as e:
+            if attempt == IMAP_ATTEMPTS:
+                raise ConnectionError(f"{host} not reachable after {attempt} attempts: {e}") from e
+            time.sleep(2 * attempt)
+    raise AssertionError("unreachable")
 
 
 # --------------------------------------------------------------------------- #
@@ -1059,6 +1169,9 @@ def main() -> int:
     g_id.add_argument("--gmail-id", dest="gmail_id", type=_gmail_hex,
                       help="fetch one mail by its Gmail message id in hex (e.g. 1234567890abcdef), "
                            "matched via X-GM-MSGID — Gmail only. Use this with the id the Gmail MCP returns.")
+    g_id.add_argument("--known", metavar="IDS",
+                      help="offline: split comma-separated Gmail ids into FILED (all documents "
+                           "already filed and verified on disk) and FETCH (needs a look), then exit")
     ap.add_argument("--type", help="document type -> folder via config folder map (e.g. invoices)")
     ap.add_argument("--folder", help="explicit target folder (overrides --type)")
     ap.add_argument("--mailbox", help="IMAP mailbox to search (overrides config)")
@@ -1112,6 +1225,12 @@ def main() -> int:
     ap.add_argument("--auth-setup", action="store_true",
                     help="one-time OAuth setup (for Workspace / when app passwords are blocked)")
     args = ap.parse_args()
+
+    if args.known is not None:
+        try:
+            return report_known([_gmail_hex(i) for i in args.known.split(",") if i.strip()])
+        except argparse.ArgumentTypeError as e:
+            ap.error(f"--known: {e}")
 
     cfg = parse_config(Path(args.config))
 
@@ -1167,21 +1286,38 @@ def main() -> int:
                  f"       (create it, fix --folder/--type, or pass --mkdir to create it)")
 
     if args.dry_run:
-        print("DRY-RUN: nothing will be written or moved.")
+        print("DRY-RUN: no document will be written, no mail moved.")
 
-    ctx = ssl.create_default_context()
-    imap = imaplib.IMAP4_SSL(host, port, ssl_context=ctx)
+    # Shortcut for a mail that is already completely filed. Never when this call could trash
+    # the mail (that decision needs the mail itself) or when --keep-all widens the selection.
+    if args.gmail_id and (args.no_trash or args.attachment) and not args.keep_all:
+        known = known_request(args.gmail_id, str(target), args.attachment)
+        if known:
+            print("KNOWN: already filed and verified on disk — mail not downloaded again.")
+            print(f"\nFiled: {len(known)}")
+            for n, path in known:
+                print(f"  - already filed (identical, skipped): {n}  ->  {path.name}")
+            print("\nProblems: 0")
+            return 0
+
+    # read-only unless we may move to Trash; resolve Gmail All-Mail locale automatically
+    readonly = not will_trash
     try:
-        method = imap_login(imap, cfg, user)
+        imap, method, mailbox = open_mailbox(host, port, cfg, user, mailbox, readonly)
     except imaplib.IMAP4.error as e:
         sys.exit(f"ERROR: IMAP login failed: {e}")
-    except RuntimeError as e:
+    except (RuntimeError, ConnectionError) as e:
         sys.exit(f"ERROR: {e}")
-    # read-only unless we may move to Trash; resolve Gmail All-Mail locale automatically
-    try:
-        mailbox = select_mailbox(imap, mailbox, host, readonly=not will_trash)
-    except RuntimeError as e:
-        sys.exit(f"ERROR: {e}")
+
+    def read_uid(*command):
+        """imap.uid for READ commands; a dropped connection is reopened once (UIDs are stable)."""
+        nonlocal imap
+        try:
+            return imap.uid(*command)
+        except TRANSIENT_NET_ERRORS:
+            imap = open_mailbox(host, port, cfg, user, mailbox, readonly)[0]
+            return imap.uid(*command)
+
     print(f"IMAP {user}@{host}:{port} ({method})  mailbox={mailbox!r}  target={target}\n")
 
     # One-time provider/delete-rule detection: probe once, print config-ready lines, exit.
@@ -1207,7 +1343,10 @@ def main() -> int:
     can_delete = trash_enabled and delete_mode not in ("refuse", "disabled")
 
     # UID-based throughout: sequence numbers shift on expunge; UIDs are stable.
-    typ, data = imap.uid("SEARCH", *build_search(args))
+    try:
+        typ, data = read_uid("SEARCH", *build_search(args))
+    except (*TRANSIENT_NET_ERRORS, RuntimeError) as e:
+        sys.exit(f"ERROR: mail search failed: {e}")
     ids = data[0].split() if data and data[0] else []
     print(f"Matched {len(ids)} message(s).\n")
 
@@ -1232,7 +1371,12 @@ def main() -> int:
     delete_skipped = []  # delete-after senders left in place because no reversible mode (NOT an error)
 
     for num in ids:
-        typ, msg_data = imap.uid("FETCH", num, "(RFC822)")
+        try:
+            typ, msg_data = read_uid("FETCH", num, "(RFC822)")
+        except (*TRANSIENT_NET_ERRORS, RuntimeError) as e:
+            # Stop here, but still report what was already filed before the connection died.
+            problems.append(f"mail connection lost, remaining mails not read: {e}")
+            break
         if typ != "OK" or not msg_data or not msg_data[0]:
             problems.append(f"fetch failed for uid {num!r}")
             continue
@@ -1256,6 +1400,8 @@ def main() -> int:
         # always be kept. Seed the guard True up front so the "never trashes the mail" contract
         # holds even when the selected document is the only recognised part in the mail.
         msg_has_unfiled = bool(args.attachment)
+        # for the ledger: every document this tool would file, and where the filed ones went
+        doc_names, doc_filed, has_unfileable = [], {}, False
         for part in msg.walk():
             if part.get_content_maintype() == "multipart":
                 continue
@@ -1269,11 +1415,13 @@ def main() -> int:
             if "inline" in disp and "attachment" not in disp:
                 skipped.append(f"inline: {fname} ({subj[:40]})")
                 msg_has_unfiled = True   # never filed -> mail must not be trashed
+                has_unfileable = True    # ...and needs a human, so never "complete"
                 continue
             if ignore_patterns and not args.keep_all and \
                     any(p in fname.lower() for p in ignore_patterns):
                 skipped.append(f"boilerplate (ignore_attachments): {fname}")
                 continue
+            doc_names.append(fname)
             if args.attachment and args.attachment.lower() not in fname.lower():
                 # selective per-document fetch: this attachment is not the one requested.
                 # (The keep-the-mail guarantee is enforced once, up front, by seeding
@@ -1360,12 +1508,6 @@ def main() -> int:
                 problems.append(f"path escape blocked: {out}")
                 msg_has_unfiled = True   # blocked write -> keep the mail
                 continue
-            if args.dry_run:
-                filed.append(f"would file: {fname}  ->  {out}   [Datum: {date_note}]")
-                msg_filed = True
-                continue
-
-            eff_target.mkdir(parents=True, exist_ok=True)
             # byte-level de-dup: if this exact attachment is already filed (same name or a
             # previous _vN), skip re-writing — re-runs must not pile up duplicate receipts.
             payload_md5 = hashlib.md5(payload).hexdigest()
@@ -1381,7 +1523,16 @@ def main() -> int:
             if dup:
                 filed.append(f"already filed (identical, skipped): {fname}  ->  {dup.name}")
                 msg_filed = True
+                doc_filed[fname] = {"md5": payload_md5, "folder": str(dup.parent), "target": str(target)}
+                if read_payload_md5(dup) is None and not args.dry_run:
+                    write_payload_md5(dup, payload_md5)   # legacy file: make it recognisable
                 continue
+            if args.dry_run:
+                filed.append(f"would file: {fname}  ->  {out}   [Datum: {date_note}]")
+                msg_filed = True
+                continue
+
+            eff_target.mkdir(parents=True, exist_ok=True)
             stem, n = out, 1
             while stem.exists():                       # never overwrite (different content)
                 stem = out.with_name(f"{out.stem}_v{n}{out.suffix}")
@@ -1398,6 +1549,7 @@ def main() -> int:
                 # Record the original payload md5 BEFORE any in-place OCR rewrite, so a
                 # later re-run de-dups on a stable fingerprint instead of the OCR'd bytes.
                 write_payload_md5(stem, payload_md5)
+                doc_filed[fname] = {"md5": payload_md5, "folder": str(stem.parent), "target": str(target)}
                 # OCR: add a searchable text layer to scanned PDFs (after verified filing).
                 if ocr_mode != "no" and ext == ".pdf":
                     if ocr_mode == "yes":
@@ -1418,6 +1570,9 @@ def main() -> int:
             else:
                 problems.append(f"verify failed: {stem}")
                 msg_has_unfiled = True   # write didn't verify -> keep the mail
+
+        if args.gmail_id and not args.keep_all:
+            remember_mail(args.gmail_id, doc_names, doc_filed, has_unfileable)
 
         # Auto-trash (default): filed AND decide_trash()=='trash'. Hard gates: verified
         # filing (msg_filed) + the pure policy (protection ALWAYS wins). The mechanism
@@ -1465,7 +1620,10 @@ def main() -> int:
             problems.append(f"expunge not OK ({expunge_plan})")
     except Exception as e:
         problems.append(f"expunge failed: {e}")
-    imap.logout()
+    try:
+        imap.logout()
+    except TRANSIENT_NET_ERRORS:
+        pass                    # everything is done; a dropped goodbye is not a failure
 
     # ---- report ----
     def block(title, items):
