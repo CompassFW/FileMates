@@ -37,6 +37,8 @@ unattended run may do.** Each user picks their own.
      auto-sort   — also auto-SORT (reversible label+archive) on a checked-off task that resolves to exactly ONE mail + a mapped label; DELETE is ALWAYS queued for your confirmation, never unattended.
      (No mode ever deletes mail unattended. Unknown value fails safe to 'queue'.) -->
 
+- `reminder_cleanup:` off           <!-- off | weekly. weekly = once per calendar week, delete reminders you already CHECKED OFF, but only if their mail has left the inbox. Open reminders and your own (untagged) ones are never touched; no mail is deleted. Each deleted reminder is first copied to the git-ignored `removed-reminders.local.md`. -->
+
 <!-- CATCH-UP: `schedule_times` are your REAL slots (e.g. 09:00 & 18:00). Host schedulers only
      fire while the app is open and skip a slot if the machine slept through it, so the setup
      registers MORE FREQUENT check ticks (e.g. 4×/day). Each tick runs a cheap gate

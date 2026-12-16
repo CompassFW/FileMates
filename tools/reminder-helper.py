@@ -82,6 +82,7 @@ class Reminder:
     body: str
     completed: bool
     due_date: Optional[str] = None
+    rid: Optional[str] = None       # Apple's reminder id; only read when asked for (cleanup)
 
 
 @dataclass
@@ -341,6 +342,32 @@ def due_slots(now: datetime, schedule_times, last_run: Optional[datetime],
     return sorted(due)
 
 
+# ── weekly cleanup of checked-off reminders (pure) ───────────────────────────
+def cleanup_due(now: datetime, last: Optional[datetime]) -> bool:
+    """Pure. Once per calendar week (Monday-based, local time of `now`)."""
+    return last is None or last.astimezone(now.tzinfo).isocalendar()[:2] != now.isocalendar()[:2]
+
+
+def plan_cleanup(reminders: list, inbox_ids: set) -> dict:
+    """Pure. Which checked-off reminders may be deleted. Open reminders never appear at all.
+
+    Kept on purpose: the user's own reminders (no [gmail:] token), and those whose mail is
+    still in the inbox. The check-off is the only record that the mail is handled, so deleting
+    it would let the next run create the same to-do again."""
+    plan: dict = {"delete": [], "keep_in_inbox": [], "keep_manual": []}
+    for rem in reminders:
+        if not rem.completed:
+            continue
+        gmail_id = parse_token(rem.body)
+        if gmail_id is None:
+            plan["keep_manual"].append(rem)
+        elif gmail_id in inbox_ids:
+            plan["keep_in_inbox"].append(rem)
+        elif rem.rid:
+            plan["delete"].append(rem)
+    return plan
+
+
 # ── catch-up I/O (kept OUT of the pure layer above) ──────────────────────────
 _TOOLS_DIR = Path(__file__).resolve().parent
 
@@ -357,6 +384,30 @@ def _skill_dir() -> Path:
 DEFAULT_CONFIG = _skill_dir() / "config.local.md"
 # last successful scheduled run; gitignored (*.local.json). Lives at the repo/skill root.
 STATE_FILE = _TOOLS_DIR.parent / ".filemates-last-run.local.json"
+CLEANUP_STATE_FILE = _TOOLS_DIR.parent / ".filemates-last-cleanup.local.json"
+# Readable copy of every reminder the cleanup deletes; gitignored (*.local.md), append-only.
+CLEANUP_BACKUP_FILE = _TOOLS_DIR.parent / "removed-reminders.local.md"
+
+
+def cleanup_enabled(path: Path) -> bool:
+    """True only for an explicit `reminder_cleanup: weekly`. Deleting is opt-in: a missing
+    file, a missing key or any other value means off."""
+    p = Path(path)
+    if not p.exists():
+        return False
+    m = re.search(r"^\s*-?\s*`?reminder_cleanup`?\s*:`?[ \t]*`?([^\n<`]*)",
+                  p.read_text(encoding="utf-8"), re.MULTILINE)
+    return bool(m) and m.group(1).strip().lower() == "weekly"
+
+
+def append_removed_reminders(path: Path, reminders: list, now: datetime) -> None:
+    """Write the backup and force it to disk BEFORE anything is deleted. Raises OSError."""
+    blocks = [f"## {r.name}\n\nremoved {now:%Y-%m-%d %H:%M}\n\n{r.body}\n" for r in reminders]
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as f:
+        f.write("\n".join(blocks) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
 
 
 def read_schedule_config(path: Path) -> tuple:
@@ -535,7 +586,22 @@ class OsascriptRunner:
         ])
         self._run(script)
 
-    def list_reminders(self, list_name: str) -> list:
+    def delete_completed(self, list_name: str, rid: str) -> None:
+        """Delete ONE reminder, addressed by its explicit id and only if it is still checked off
+        at that moment (the user may have re-opened it). Never a predicate, never retried."""
+        if not re.fullmatch(r"x-apple-reminder://[0-9A-Za-z-]+", rid or ""):
+            raise ValueError(f"not a reminder id: {rid!r}")
+        self._run("\n".join([
+            'tell application "Reminders"',
+            f"    set theItem to reminder id {_as_quote(rid)} of list {_as_quote(list_name)}",
+            "    if completed of theItem is not true then",
+            '        error "reminder was re-opened, not deleted" number 9002',
+            "    end if",
+            "    delete theItem",
+            "end tell",
+        ]))
+
+    def list_reminders(self, list_name: str, with_ids: bool = False) -> list:
         """Return [Reminder, …] for the given list (open AND completed — dedup needs both).
 
         SEC-2: the BODY is emitted as the TRAILING field and parsed with a CAPPED split, so a
@@ -544,7 +610,9 @@ class OsascriptRunner:
         records separated by RS, parsed with split(US, 2). US (0x1f) / RS (0x1e) are control
         chars; _as_quote strips them from any value the helper itself writes, but the body is
         attacker-influenced (parsed-mail text), so the trailing-field + capped-split layout is
-        what actually guarantees robustness, not the sanitizer alone."""
+        what actually guarantees robustness, not the sanitizer alone.
+
+        with_ids=True puts Apple's reminder id in front of each record (cleanup needs it)."""
         quoted = _as_quote(list_name)
         unit, rec = chr(0x1F), chr(0x1E)
         script = "\n".join([
@@ -580,6 +648,8 @@ class OsascriptRunner:
             "    else",
             "        set theBody to (rawBody as string)",
             "    end if",
+            *(["    set theOut to theOut & (item theIndex of idsBefore as string) & theUnit"]
+              if with_ids else []),
             "    set theOut to theOut & (item theIndex of theNames as string) & theUnit"
             " & (item theIndex of theFlags as string) & theUnit & theBody & theRec",
             "end repeat",
@@ -592,13 +662,14 @@ class OsascriptRunner:
                 continue
             # Capped split: at most 2 splits → [name, completed, body]. A US inside the body
             # is left untouched in the trailing field, so the flag is never shifted (SEC-2).
-            fields = record.split(unit, 2)
+            fields = record.split(unit, 3 if with_ids else 2)
+            rid = fields.pop(0) if with_ids else None
             if len(fields) < 3:
                 continue
             name, done, body = fields[0], fields[1], fields[2]
             reminders.append(Reminder(
                 name=name, body=body,
-                completed=done.strip().lower() == "true",
+                completed=done.strip().lower() == "true", rid=rid,
             ))
         return reminders
 
@@ -975,6 +1046,63 @@ def cmd_react(args, runner: OsascriptRunner, resolver: MailResolver) -> int:
     return 0
 
 
+def cmd_cleanup(args, runner: OsascriptRunner) -> int:
+    """Delete checked-off reminders once a week. Exit 0 = done or nothing to do, 1 = problem
+    (the week stays open, the next run retries), 2 = malformed ids (nothing read or deleted)."""
+    ids = [i.strip() for i in args.inbox_ids.split(",")] if args.inbox_ids.strip() else []
+    if not all(re.fullmatch(r"[0-9a-f]+", i) for i in ids):
+        print("cleanup: --inbox-ids must be comma-separated Gmail message ids "
+              "(nothing was deleted)", file=sys.stderr)
+        return 2
+    now = datetime.fromisoformat(args.now) if args.now else datetime.now()
+    now = now.astimezone() if now.tzinfo is None else now
+    state = args.state or CLEANUP_STATE_FILE
+    if not args.dry_run:
+        if not cleanup_enabled(Path(args.config) if args.config else DEFAULT_CONFIG):
+            print("NOOP (reminder_cleanup is not set to weekly)")
+            return 0
+        if not cleanup_due(now, read_last_run(state)):
+            print("NOOP (already cleaned up this week)")
+            return 0
+    # A truncated inbox listing would make handled-but-still-present mails look gone.
+    if len(set(ids)) != args.inbox_total:
+        print(f"cleanup: got {len(set(ids))} inbox ids but the inbox holds {args.inbox_total} "
+              "(nothing was deleted)", file=sys.stderr)
+        return 1
+    plan = plan_cleanup(runner.list_reminders(args.list, with_ids=True), set(ids))
+    doomed, problems = plan["delete"], []
+    if doomed and not args.dry_run:
+        try:
+            append_removed_reminders(Path(args.backup or CLEANUP_BACKUP_FILE), doomed, now)
+        except OSError as e:
+            print(f"cleanup: cannot write the backup (nothing was deleted): {e}", file=sys.stderr)
+            return 1
+        for rem in doomed:
+            try:
+                runner.delete_completed(args.list, rem.rid)
+            except (RuntimeError, ValueError) as e:
+                problems.append(f"{rem.name}: {e}")
+        left = {r.rid for r in runner.list_reminders(args.list, with_ids=True)}
+        failed = [rem for rem in doomed if rem.rid in left]
+        problems += [f"{rem.name}: still in the list" for rem in failed
+                     if not any(p.startswith(f"{rem.name}: ") for p in problems)]
+        doomed = [rem for rem in doomed if rem.rid not in left]
+    print(f"{'would delete' if args.dry_run else 'deleted'}: {len(doomed)}  "
+          f"kept (mail still in inbox): {len(plan['keep_in_inbox'])}  "
+          f"kept (your own): {len(plan['keep_manual'])}")
+    if args.dry_run:
+        for rem in doomed:
+            print(f"  - {rem.name}")
+        return 0
+    print(f"Problems: {len(problems)}")
+    for p in problems:
+        print(f"  - {p}")
+    if problems:
+        return 1
+    write_last_run(state, now)
+    return 0
+
+
 def cmd_check_catchup(args) -> int:
     """Catch-up gate for the scheduled run. Reads schedule_times + the last-success state and
     decides whether a scheduled slot is overdue & unfulfilled. Prints DUE <n> / NOOP. Exit
@@ -999,6 +1127,8 @@ def cmd_check_catchup(args) -> int:
     due = due_slots(now, times, read_last_run(state_path))
     if due:
         print(f"DUE {len(due)}")
+        if cleanup_enabled(cfg_path) and cleanup_due(now, read_last_run(CLEANUP_STATE_FILE)):
+            print("CLEANUP due this week")
         return 10
     print("NOOP")
     return 0
@@ -1058,7 +1188,7 @@ def cmd_match_waiting(args) -> int:
     return 0
 
 
-def main(argv=None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="FileMates reminder-helper — Apple Reminders ↔ mail.",
                                  allow_abbrev=False)   # destructive-adjacent CLI: full flags only
     ap.add_argument("--version", action="version", version=f"FileMates reminder-helper {__version__}")
@@ -1104,7 +1234,25 @@ def main(argv=None) -> int:
                          help="inbox mails as an inline JSON list: [{gmail_id, from, subject}, …]")
     p_match.add_argument("--config", help="config.local.md path (default: the skill config)")
 
+    p_clean = sub.add_parser("cleanup", allow_abbrev=False,
+                             help="once a week: delete checked-off reminders whose mail left the inbox")
+    p_clean.add_argument("--inbox-ids", required=True, metavar="ID,ID",
+                         help="ALL message ids currently in the inbox (empty string = empty inbox)")
+    p_clean.add_argument("--inbox-total", required=True, type=int,
+                         help="Gmail's own INBOX message count; must match, else nothing is deleted")
+    p_clean.add_argument("--dry-run", action="store_true", help="show what would go, delete nothing")
+    p_clean.add_argument("--config", help="config.local.md path (default: the skill config)")
+    p_clean.add_argument("--state", help="state file path (default: .filemates-last-cleanup.local.json)")
+    p_clean.add_argument("--backup", help="backup file path (default: removed-reminders.local.md)")
+    p_clean.add_argument("--now", help="ISO timestamp override for 'now' (testing only)")
+    return ap
+
+
+def main(argv=None) -> int:
+    ap = build_parser()
     args = ap.parse_args(argv)
+    if args.cmd == "cleanup":
+        return cmd_cleanup(args, OsascriptRunner())
     if args.cmd == "check-catchup":
         return cmd_check_catchup(args)
     if args.cmd == "record-run":

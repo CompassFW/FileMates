@@ -285,7 +285,17 @@ For each FileMates-created reminder (carries a `[gmail:<id>]` tag) that the user
 1. **Resolve the EXACTLY ONE linked mail** via the reminder's `[gmail:<id>]`, and sort **only that one mail** away into its category (most specific mapped label + archive, remove `INBOX`). **Never bulk-archive / never touch any mail that wasn't the one linked to a checked-off reminder** — sorting away mails the user didn't check off is a bug (the user then has to dig the mail back out).
    **Multi-to-do mails:** if the same `[gmail:<id>]` is linked by **several** to-dos (one mail → many tasks), sort/delete the mail **only once ALL of them are checked off** — never while a sibling task is still open.
 2. **If the `[gmail:<id>]` does not resolve to a real mail, or no label/category is mapped for it → ask the user**; never guess a label and never act on a different mail.
-3. **Never auto-delete.** Deleting a mail happens **only after asking the user**, and only for clear call-to-action mails. There is **no** time-based auto-delete of reminders or mail.
+3. **Never auto-delete.** Deleting a mail happens **only after asking the user**, and only for clear call-to-action mails. There is **no** time-based auto-delete of mail. Reminders are deleted only by the opt-in weekly cleanup below.
+
+**Weekly cleanup of checked-off reminders (opt-in, `reminder_cleanup: weekly`).** `check-catchup`
+prints `CLEANUP due this week` when it is time. Then, as the last step before `record-run`:
+`python3 tools/reminder-helper.py --list "Email-Tasks" cleanup --inbox-ids <id>,<id>,… --inbox-total <n>`
+with **every message id** (not thread ids) that was in the inbox in the Phase 3 scan and the
+`INBOX` count read at the same moment. The helper deletes a checked-off reminder only if its mail
+is not among those ids, after writing it to `removed-reminders.local.md`. If ids and count do not
+match, it deletes nothing and exits 1: complete the listing, never adjust the number. A reminder
+whose mail is still in the inbox stays, because the check-off is the only record that the mail is
+handled. No mail is touched. `--dry-run` shows what would go.
 
 **NEVER modify or delete a reminder without a `[gmail:<id>]` tag** — those are the user's own manual reminders and are strictly off-limits (the list mixes both).
 
