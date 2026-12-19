@@ -5,6 +5,13 @@ All notable changes to FileMates are documented here. The format follows
 [SemVer](https://semver.org/) (0.x = early project, interfaces may still change).
 Maintained automatically by release-please from Conventional Commits.
 
+## [0.8.1](https://github.com/CompassFW/FileMates/compare/v0.8.0...v0.8.1) (2026-12-19)
+
+
+### Bug Fixes
+
+* **fetch:** recognise filed documents that were moved into a subfolder ([d60458c](https://github.com/CompassFW/FileMates/commit/d60458c5b10af56db6d2e1b087ac0b657e0fa826))
+
 ## [0.8.0](https://github.com/CompassFW/FileMates/compare/v0.7.0...v0.8.0) (2026-12-16)
 
 
