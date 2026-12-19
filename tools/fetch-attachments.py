@@ -404,16 +404,19 @@ def matches_payload(existing: Path, payload_md5: str) -> bool:
 
 
 def find_filed_by_payload(folder: Path, payload_md5: str) -> Path | None:
-    """Any document already filed in `folder` whose recorded payload fingerprint matches,
-    REGARDLESS of its filename. This is the name-independent de-dup: a re-processed
+    """Any document already filed in `folder` or below it whose recorded payload fingerprint
+    matches, REGARDLESS of its filename. This is the name-independent de-dup: a re-processed
     attachment whose chosen name drifted between runs (e.g. a payroll list labelled by
     different providers) is still recognised as the same document and not re-filed.
 
     Reads only the tiny `.<name>.payload-md5` sidecars that every tool-filed document
     carries (cheap) — never hashes whole files here. Legacy files without a sidecar are
-    handled by the name-based fallback at the call site."""
+    handled by the name-based fallback at the call site.
+
+    Subfolders count because documents get sorted into them after filing (e.g. annual
+    accounts into one folder per fiscal year); a copy in `folder` itself wins."""
     try:
-        sidecars = list(folder.glob(".*.payload-md5"))
+        sidecars = sorted(folder.rglob(".*.payload-md5"), key=lambda p: (len(p.parts), str(p)))
     except OSError:
         return None
     suffix = ".payload-md5"

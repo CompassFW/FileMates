@@ -155,3 +155,61 @@ def test_broken_ledger_is_ignored_not_trusted(drive):
         fa.FILED_LEDGER.write_text(junk)
         rc, out, connects = drive(raw)
         assert (rc, connects) == (0, 1) and "already filed" in out
+
+
+# --- documents sorted into a subfolder after filing --------------------------------------- #
+# Real duplicate 2026-12-19: annual accounts are filed into one folder and then moved into a
+# subfolder per fiscal year (tools/move-files.py takes the sidecar along). The next run looked
+# only in the folder itself, so it filed all four documents a second time.
+def _move_to_subfolder(root, name, new_name, sub="2025"):
+    (root / sub).mkdir(exist_ok=True)
+    src, dst = root / name, root / sub / new_name
+    side = fa._payload_md5_sidecar(src)
+    src.rename(dst)
+    side.rename(fa._payload_md5_sidecar(dst))
+    return dst
+
+
+def test_document_moved_into_a_subfolder_still_counts_as_filed(drive, monkeypatch, capsys):
+    raw = _mail(("a.pdf", b"%PDF-1 a"))
+    drive(raw)
+    _move_to_subfolder(drive.dir / "Rechnungen", "a.pdf", "Accounts_2025.pdf")
+    rc, out = _known(monkeypatch, capsys, drive.dir, GID)
+    assert rc == 0 and "FILED: 1" in out and "FETCH: 0" in out
+
+
+def test_document_moved_into_a_subfolder_is_not_filed_again(drive):
+    raw = _mail(("a.pdf", b"%PDF-1 a"))
+    drive(raw)
+    root = drive.dir / "Rechnungen"
+    _move_to_subfolder(root, "a.pdf", "Accounts_2025.pdf")
+    fa.FILED_LEDGER.unlink()                              # the real path must hold on its own
+    rc, out, connects = drive(raw)
+    assert (rc, connects) == (0, 1)
+    assert "already filed" in out
+    assert [p.relative_to(root).as_posix() for p in root.rglob("*.pdf")] == ["2025/Accounts_2025.pdf"]
+
+
+def test_sidecar_without_its_document_in_a_subfolder_does_not_count(drive):
+    raw = _mail(("a.pdf", b"%PDF-1 a"))
+    drive(raw)
+    root = drive.dir / "Rechnungen"
+    _move_to_subfolder(root, "a.pdf", "gone.pdf").unlink()
+    drive(raw)
+    assert (root / "a.pdf").exists()
+
+
+def test_new_version_is_filed_although_the_old_one_sits_in_a_subfolder(drive):
+    root = drive.dir / "Rechnungen"
+    drive(_mail(("a.pdf", b"%PDF-1 a")))
+    _move_to_subfolder(root, "a.pdf", "a.pdf")
+    drive(_mail(("a.pdf", b"%PDF-1 a, corrected")), gid="1a2b3c4d5e6f7082")
+    assert (root / "a.pdf").read_bytes() == b"%PDF-1 a, corrected"
+
+
+def test_copy_in_the_folder_itself_wins_over_one_in_a_subfolder(tmp_path):
+    for p in (tmp_path / "2025" / "a.pdf", tmp_path / "z.pdf"):
+        p.parent.mkdir(exist_ok=True)
+        p.write_bytes(b"x")
+        fa.write_payload_md5(p, "0" * 32)
+    assert fa.find_filed_by_payload(tmp_path, "0" * 32) == tmp_path / "z.pdf"
